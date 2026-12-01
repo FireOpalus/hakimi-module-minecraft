@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 from typing import Any, Literal
@@ -11,17 +12,90 @@ from ..world_state import WorldStateManager
 from .base import sanitize_sensor_text
 from .minecraft_slot import MinecraftSlotModule
 
+_MC_DISPATCH_GOAL_RPC_TIMEOUT = 50.0
 _MC_ALLOWED_DISPATCH_FIELDS = (
     "action_type",
+    "intent",
     "topic",
     "block_type",
+    "item_name",
+    "fuel_name",
+    "target_mob",
+    "crop",
+    "mode",
+    "station_type",
+    "count",
+    "max_stacks",
+    "radius",
+    "max_distance",
+    "target_y",
     "x",
     "y",
     "z",
+    "xz_only",
     "target_player",
+    "message",
+    "sleep_server",
     "intent_note",
     "mood",
     "gate_condition",
+)
+_OPTIONAL_EMPTY_STR_FIELDS = frozenset(
+    {
+        "intent",
+        "topic",
+        "block_type",
+        "item_name",
+        "fuel_name",
+        "target_mob",
+        "crop",
+        "mode",
+        "station_type",
+        "target_player",
+    }
+)
+_STATUS_SYNC_KEYS = (
+    "snapshot",
+    "bridge_ready",
+    "mc_enabled",
+    "mc_configured",
+    "paused",
+    "connected",
+    "activity",
+    "phase",
+    "combat_mode",
+    "guard_target",
+)
+_PASSTHROUGH_ARTIFACT_KEYS = (
+    "partial",
+    "steps_completed",
+    "smelted_count",
+    "remaining_in_furnace",
+    "moved_blocks",
+    "fled_to",
+    "block",
+    "pos",
+    "station_pos",
+    "bed_pos",
+    "chest_pos",
+    "chest_summary",
+    "uncollected_count",
+    "signs",
+    "rare_blocks",
+    "missing_materials",
+    "killed_count",
+    "attacked_count",
+    "harvested_count",
+    "planted_count",
+    "segments_completed",
+    "remaining_distance",
+    "heading",
+    "bearing_deg",
+    "used_cave_breadcrumb",
+    "station_type",
+    "furnace_pos",
+    "placed_pos",
+    "shelter_pos",
 )
 
 
@@ -47,10 +121,13 @@ class MinecraftNodeAdapter:
     async def _sync_mc_world_focus(self, module):
         world = await self._ensure_world_state_ready()
         snap = module.snapshot
-        task = (
-            snap.active_task if snap.connected and not module.paused and module.bridge_ready else ""
-        )
-        await world.experience.mc_snapshot(task, snap.updated_at)
+        if snap.connected and not module.paused and module.bridge_ready:
+            task = snap.active_task or "online"
+            disconnected = False
+        else:
+            task = ""
+            disconnected = not snap.connected
+        await world.experience.mc_snapshot(task, snap.updated_at, disconnected=disconnected)
 
     async def _apply_mc_status_data(
         self, mc_mod: MinecraftSlotModule, data: dict[str, Any]
@@ -121,12 +198,33 @@ class MinecraftNodeAdapter:
                     key: ticket[key]
                     for key in _MC_ALLOWED_DISPATCH_FIELDS
                     if ticket.get(key) is not None
+                    and not (key in _OPTIONAL_EMPTY_STR_FIELDS and ticket.get(key) == "")
                 }
-                for axis in ("x", "y", "z"):
+                for axis in ("x", "y", "z", "max_distance"):
                     value = params.pop(axis, None)
                     if type(value) in (int, float) and math.isfinite(value):
                         params[axis] = float(value)
-                data = await transport.call("mc.dispatch_goal", params)
+                for int_field in ("count", "max_stacks", "radius", "target_y"):
+                    ival = params.pop(int_field, None)
+                    if type(ival) is int:
+                        params[int_field] = ival
+                if "xz_only" in params:
+                    if params["xz_only"] is True:
+                        params["xz_only"] = True
+                    else:
+                        params.pop("xz_only", None)
+                call_kwargs: dict[str, Any] = {}
+                try:
+                    sig = inspect.signature(transport.call)
+                except (TypeError, ValueError):
+                    sig = None
+                if sig is not None and (
+                    "timeout" in sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                ):
+                    base_timeout = float(getattr(self.s, "node_ws_rpc_timeout", 15.0))
+                    call_kwargs["timeout"] = max(base_timeout, _MC_DISPATCH_GOAL_RPC_TIMEOUT)
+                data = await transport.call("mc.dispatch_goal", params, **call_kwargs)
         except Rejected as exc:
             return {"ok": False, "reason": str(exc), "summary": await module.get_sensor_summary()}
 
@@ -136,19 +234,7 @@ class MinecraftNodeAdapter:
                 "reason": "mc_invalid_receipt",
                 "summary": await module.get_sensor_summary(),
             }
-        if any(
-            k in data
-            for k in (
-                "snapshot",
-                "bridge_ready",
-                "mc_enabled",
-                "mc_configured",
-                "paused",
-                "connected",
-                "activity",
-                "phase",
-            )
-        ):
+        if any(k in data for k in _STATUS_SYNC_KEYS):
             await self._apply_mc_status_data(module, data)
         if "ok" in data:
             ok = data["ok"] is True and data.get("accepted", True) is True
@@ -156,7 +242,7 @@ class MinecraftNodeAdapter:
             ok = data.get("bridge_ready") is True
         else:
             ok = data.get("accepted") is True
-        artifacts = {
+        artifacts: dict[str, Any] = {
             k: getattr(module, k) for k in ("bridge_ready", "mc_enabled", "mc_configured", "paused")
         }
         artifacts["connected"] = module.snapshot.connected
@@ -164,6 +250,9 @@ class MinecraftNodeAdapter:
             artifacts["accepted"] = data["accepted"] is True
         if "phase" in data:
             artifacts["phase"] = sanitize_sensor_text(str(data["phase"]), self.s, max_tokens=12)
+        for key in _PASSTHROUGH_ARTIFACT_KEYS:
+            if key in data and data[key] is not None:
+                artifacts[key] = data[key]
         return {
             "ok": ok,
             "summary": data.get("summary") or await module.get_sensor_summary(),
