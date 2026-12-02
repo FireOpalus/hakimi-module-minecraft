@@ -337,7 +337,7 @@ class ConnectArgs(NoArgs):
 
 
 class DisconnectArgs(NoArgs):
-    sleep_server: bool = False
+    sleep_server: bool | None = None
 
 
 class BuildArgs(NoArgs):
@@ -352,7 +352,7 @@ class BlockArgs(NoArgs):
 class MineArgs(NoArgs):
     block_type: str = Field(default="", max_length=48, pattern=r"^[a-z0-9_:]*$")
     count: int = Field(default=1, ge=1, le=16)
-    mode: Literal["", "vein", "staircase", "branch"] = ""
+    mode: Literal["vein", "staircase", "branch"] = "vein"
     target_y: int | None = Field(default=None, ge=-64, le=320)
 
 
@@ -554,6 +554,12 @@ class PositionArgs(NoArgs):
     xz_only: bool = False
     max_distance: float | None = Field(default=None, ge=1.0, le=2048.0)
 
+    @model_validator(mode="after")
+    def _require_y_unless_xz_only(self) -> PositionArgs:
+        if not self.xz_only and self.y is None:
+            raise ValueError("missing_y_coordinate")
+        return self
+
 
 class FollowArgs(NoArgs):
     target_player: str = Field(pattern=r"^[A-Za-z0-9_]{1,16}$")
@@ -596,6 +602,46 @@ _EFFORTFUL_VERBS = frozenset(
     }
 )
 _OWNER_CHAT_VERBS = frozenset({"connect", "disconnect"})
+_MACRO_PLANNER_VERBS = frozenset({"build_plan"})
+_MICRO_GAME_VERBS = frozenset(
+    {
+        "explore",
+        "mine",
+        "gather",
+        "craft",
+        "acquire",
+        "smelt",
+        "hunt",
+        "attack",
+        "farm",
+        "interact",
+        "sleep",
+        "chest",
+        "drop_junk",
+        "place",
+        "give",
+        "shelter",
+        "guard",
+        "evade",
+        "goto",
+        "follow",
+        "chat",
+        "observe",
+        "look_signs",
+        "stop",
+        "idle",
+    }
+)
+_ADMIN_ONLY_VERBS = frozenset({"status", "pause", "resume"})
+_TACTICAL_MC_EVENTS = frozenset(
+    {
+        "mc_health_alert",
+        "mc_death",
+        "mc_creeper_alert",
+        "mc_combat_retreat",
+        "mc_low_food",
+    }
+)
 
 
 class MinecraftSlotModule(BaseModule):
@@ -719,6 +765,15 @@ class MinecraftSlotModule(BaseModule):
                     args["topic"] = sanitize_sensor_text(
                         str(call.evidence["payload"].get("title", "")), self.settings, max_tokens=20
                     )
+                if verb == "disconnect":
+                    exit_reason = str(call.ticket.get("exit_reason") or "").strip()
+                    sleep_server = args.get("sleep_server")
+                    if sleep_server is None:
+                        args["sleep_server"] = bool(
+                            exit_reason == "sleeping" and not self.snapshot.nearby_players
+                        )
+                    else:
+                        args["sleep_server"] = bool(sleep_server)
                 res = await self.dispatch_goal({"action_type": verb, **args})
                 if res.ok:
                     status, reason = (
@@ -746,13 +801,17 @@ class MinecraftSlotModule(BaseModule):
                     status, reason or "mc_rejected", {"result": res.model_dump(mode="json")}
                 )
 
-            admin_only = verb in {"status", "pause", "resume"}
+            admin_only = verb in _ADMIN_ONLY_VERBS
             if admin_only:
                 origins: frozenset[str] = frozenset({"admin"})
             elif verb in _OWNER_CHAT_VERBS:
                 origins = AUTONOMOUS | {"owner_chat", "admin"}
-            else:
+            elif verb in _MACRO_PLANNER_VERBS:
                 origins = AUTONOMOUS | {"admin"}
+            elif verb in _MICRO_GAME_VERBS:
+                origins = frozenset({"rule", "legacy", "admin"})
+            else:
+                raise ValueError(f"unclassified_mc_verb:{verb}")
             return Action(
                 name="mc." + verb,
                 description=description,
@@ -1030,11 +1089,14 @@ class MinecraftSlotModule(BaseModule):
         """Publish a sanitized MilestoneEvent via the attached WorldStateManager."""
         if self.world_state is None:
             return None
+        macro_imp: Literal["low", "normal", "high"] = (
+            "normal" if event_type in _TACTICAL_MC_EVENTS and importance == "high" else importance
+        )
         return await self.world_state.publish_event(
             self.module_id,
             event_type,
             payload if payload is not None else {},
-            importance=importance,
+            importance=macro_imp,
         )
 
     async def update_snapshot(
@@ -1095,7 +1157,7 @@ class MinecraftSlotModule(BaseModule):
                 await self.publish_milestone(
                     "mc_health_alert",
                     {"health": curr.health, "dimension": curr.dimension},
-                    importance="high",
+                    importance="normal",
                 )
         return curr
 

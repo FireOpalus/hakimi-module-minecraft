@@ -13,6 +13,15 @@ from .base import sanitize_sensor_text
 from .minecraft_slot import MinecraftSlotModule
 
 _MC_DISPATCH_GOAL_RPC_TIMEOUT = 50.0
+_TACTICAL_MC_EVENTS = frozenset(
+    {
+        "mc_health_alert",
+        "mc_death",
+        "mc_creeper_alert",
+        "mc_combat_retreat",
+        "mc_low_food",
+    }
+)
 _MC_ALLOWED_DISPATCH_FIELDS = (
     "action_type",
     "intent",
@@ -278,6 +287,8 @@ class MinecraftNodeAdapter:
             importance: Literal["low", "normal", "high"] = (
                 raw_imp if raw_imp in ("low", "normal", "high") else "normal"
             )
+            if clean_type in _TACTICAL_MC_EVENTS and importance == "high":
+                importance = "normal"
             event_data = (
                 dict(payload["payload"])
                 if isinstance(payload.get("payload"), dict)
