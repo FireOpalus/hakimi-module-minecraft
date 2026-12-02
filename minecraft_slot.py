@@ -3,13 +3,68 @@
 from __future__ import annotations
 
 import inspect
-import math
-import re
-import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel
+
+from hakimi_plugin_sdk.mc_common import (
+    ADMIN_ONLY_VERBS as _ADMIN_ONLY_VERBS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    BRIDGE_FLAG_KEYS as _BRIDGE_FLAG_KEYS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    EFFORTFUL_VERBS as _EFFORTFUL_VERBS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    MACRO_PLANNER_VERBS as _MACRO_PLANNER_VERBS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    MICRO_GAME_VERBS as _MICRO_GAME_VERBS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    NON_SNAPSHOT_KEYS as _NON_SNAPSHOT_KEYS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    OWNER_CHAT_VERBS as _OWNER_CHAT_VERBS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    SNAPSHOT_FIELD_KEYS as _SNAPSHOT_FIELD_KEYS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    UNCERTAIN_REASONS as _UNCERTAIN_REASONS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    AcquireArgs,
+    AttackArgs,
+    BuildArgs,
+    ChatArgs,
+    ChestArgs,
+    ConnectArgs,
+    CraftArgs,
+    DisconnectArgs,
+    DropJunkArgs,
+    FarmArgs,
+    FollowArgs,
+    GatherArgs,
+    GiveArgs,
+    GuardArgs,
+    HuntArgs,
+    InteractArgs,
+    MineArgs,
+    MinecraftSnapshot,
+    PlaceArgs,
+    PositionArgs,
+    ShelterArgs,
+    SmeltArgs,
+    downgrade_tactical_importance,
+    enrich_mc_milestone_payload,
+    fmt_num,
+    normalize_dimension,
+    sanitize_snapshot_dict,
+    serialize_pos,
+)
 
 from ..config import Settings
 from .actions import AUTONOMOUS, Action, ActionCall, NoArgs, Outcome
@@ -18,630 +73,7 @@ from .base import AttentionLevel, BaseModule, GoalResult, NodeRegion, sanitize_s
 if TYPE_CHECKING:
     from ..world_state import MilestoneEvent, WorldStateManager
 
-
-def _fmt_num(val: int | float) -> str:
-    fval = float(val)
-    return str(int(fval)) if fval.is_integer() else str(round(fval, 1))
-
-
-def _normalize_pos(pos: Any, settings: Settings | None) -> tuple[float, float, float] | str | None:
-    if pos is None:
-        return None
-    if isinstance(pos, dict) and all(k in pos for k in ("x", "y", "z")):
-        try:
-            vals = (pos["x"], pos["y"], pos["z"])
-            if any(isinstance(v, bool) for v in vals):
-                raise TypeError("bool_coord")
-            x, y, z = float(vals[0]), float(vals[1]), float(vals[2])
-            if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
-                return (x, y, z)
-        except (TypeError, ValueError):
-            pass
-        return sanitize_sensor_text(str(pos), settings, max_tokens=16) or None
-    if isinstance(pos, (list, tuple)) and len(pos) == 3:
-        try:
-            if any(isinstance(v, bool) for v in pos):
-                raise TypeError("bool_coord")
-            x, y, z = float(pos[0]), float(pos[1]), float(pos[2])
-            if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
-                return (x, y, z)
-        except (TypeError, ValueError):
-            pass
-        return sanitize_sensor_text(str(pos), settings, max_tokens=16) or None
-    if isinstance(pos, str):
-        cleaned = sanitize_sensor_text(pos, settings, max_tokens=16)
-        return cleaned or None
-    return sanitize_sensor_text(str(pos), settings, max_tokens=16) or None
-
-
-def _normalize_dimension(raw: Any, settings: Settings | None) -> str:
-    cleaned = sanitize_sensor_text(str(raw or ""), settings, max_tokens=12).strip()
-    if cleaned.lower().startswith("minecraft:"):
-        cleaned = cleaned[10:]
-    return cleaned
-
-
-_ITEM_ID_RE = re.compile(r"^[a-z0-9_]{1,48}\Z")
-_INVENTORY_ENTRY_RE = re.compile(r"^[a-z0-9_]{1,48}:[1-9][0-9]{0,4}\Z")
-_PLAYER_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,16}\Z")
-_EQUIPMENT_SLOTS = ("main_hand", "off_hand", "head", "chest", "legs", "feet")
-_EMPTY_EQUIPMENT: dict[str, str] = {slot: "" for slot in _EQUIPMENT_SLOTS}
-_VALID_TIME_OF_DAY = frozenset({"day", "sunset", "night", "sunrise"})
-_VALID_REFLEX_MODES = frozenset(
-    {
-        "auto_eat",
-        "shield_ready",
-        "shield_raised",
-        "auto_torch",
-        "sheltered",
-        "combat_retreat",
-        "evade_active",
-        "hazard_fire",
-        "hazard_water",
-        "hazard_lava",
-        "hazard_suffocation",
-        "hazard_void",
-        "hazard_freeze",
-        "hazard_contact",
-        "hazard_powder_snow",
-        "hazard_cactus",
-        "hazard_berry_bush",
-        "unstuck_blacklist",
-    }
-)
-
-
-def _normalize_item_id(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return ""
-    cleaned = raw.strip().lower()
-    if cleaned.startswith("minecraft:"):
-        cleaned = cleaned[10:]
-    return cleaned if _ITEM_ID_RE.fullmatch(cleaned) else ""
-
-
-def _sanitize_equipment(raw: Any, *, connected: bool) -> dict[str, str]:
-    out = dict(_EMPTY_EQUIPMENT)
-    if not connected or not isinstance(raw, dict):
-        return out
-    for slot in _EQUIPMENT_SLOTS:
-        out[slot] = _normalize_item_id(raw.get(slot))
-    return out
-
-
-def _sanitize_inventory_summary(raw: Any, *, connected: bool) -> list[str]:
-    if not connected or not isinstance(raw, (list, tuple)):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for entry in raw:
-        if len(out) >= 16:
-            break
-        if not isinstance(entry, str):
-            continue
-        stripped = entry.strip()
-        item_part, sep, count_part = stripped.rpartition(":")
-        if not sep:
-            continue
-        clean_item = _normalize_item_id(item_part)
-        if not clean_item or clean_item in seen:
-            continue
-        formatted = f"{clean_item}:{count_part.strip()}"
-        if _INVENTORY_ENTRY_RE.fullmatch(formatted):
-            seen.add(clean_item)
-            out.append(formatted)
-    return out
-
-
-def _sanitize_time_of_day(
-    raw: Any, *, connected: bool
-) -> Literal["", "day", "sunset", "night", "sunrise"]:
-    if not connected or not isinstance(raw, str):
-        return ""
-    cleaned = raw.strip().lower()
-    if cleaned == "day":
-        return "day"
-    if cleaned == "sunset":
-        return "sunset"
-    if cleaned == "night":
-        return "night"
-    if cleaned == "sunrise":
-        return "sunrise"
-    return ""
-
-
-def _sanitize_nearby_resources(raw: Any, *, connected: bool) -> list[str]:
-    if not connected or not isinstance(raw, (list, tuple)):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for entry in raw:
-        if len(out) >= 12:
-            break
-        clean = _normalize_item_id(entry)
-        if not clean or clean in seen:
-            continue
-        seen.add(clean)
-        out.append(clean)
-    return out
-
-
-def _sanitize_reflex_modes(raw: Any, *, connected: bool) -> list[str]:
-    if not connected or not isinstance(raw, (list, tuple)):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for entry in raw:
-        if len(out) >= 8:
-            break
-        if not isinstance(entry, str):
-            continue
-        clean = entry.strip().lower()
-        if clean in _VALID_REFLEX_MODES and clean not in seen:
-            seen.add(clean)
-            out.append(clean)
-    return out
-
-
-_BRIDGE_FLAG_KEYS = ("bridge_ready", "mc_enabled", "mc_configured", "paused")
-_NON_SNAPSHOT_KEYS = frozenset(
-    {
-        "bridge_ready",
-        "mc_enabled",
-        "mc_configured",
-        "paused",
-        "phase",
-        "snapshot",
-        "milestone",
-        "reason",
-        "accepted",
-        "ok",
-    }
-)
-_SNAPSHOT_FIELD_KEYS = frozenset(
-    {
-        "connected",
-        "dimension",
-        "pos",
-        "health",
-        "food",
-        "activity",
-        "active_task",
-        "nearby_entities",
-        "nearby_players",
-        "recent_chat_or_sign",
-        "equipment",
-        "inventory_summary",
-        "free_slots",
-        "safe_food_count",
-        "in_water",
-        "in_shelter",
-        "sky_exposed",
-        "sky_light",
-        "combat_mode",
-        "guard_target",
-        "time_of_day",
-        "nearby_resources",
-        "reflex_modes",
-        "last_death_pos",
-        "last_death_dimension",
-        "last_death_at",
-        "cave_entry_pos",
-        "wearing_gold_armor",
-        "has_water_bucket",
-        "updated_at",
-    }
-)
-
-
-class MinecraftSnapshot(BaseModel):
-    """Sanitized snapshot of the remote CN Mineflayer agent."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    connected: bool = False
-    dimension: str = ""
-    pos: tuple[float, float, float] | str | None = None
-    health: float | None = Field(default=None, ge=0)
-    food: float | None = Field(default=None, ge=0)
-    active_task: str = ""
-    activity: str = ""
-    nearby_entities: list[str] = Field(default_factory=list)
-    nearby_players: tuple[str, ...] = ()
-    recent_chat_or_sign: str = ""
-    equipment: dict[str, str] = Field(default_factory=lambda: dict(_EMPTY_EQUIPMENT))
-    inventory_summary: list[str] = Field(default_factory=list, max_length=16)
-    free_slots: int | None = Field(default=None, ge=0, le=36)
-    safe_food_count: int | None = Field(default=None, ge=0, le=2304)
-    in_water: bool = False
-    in_shelter: bool = False
-    sky_exposed: bool | None = None
-    sky_light: int | None = Field(default=None, ge=0, le=15)
-    combat_mode: Literal["evade", "guard"] = "evade"
-    guard_target: str = Field(default="", max_length=16)
-    time_of_day: Literal["", "day", "sunset", "night", "sunrise"] = ""
-    nearby_resources: list[str] = Field(default_factory=list, max_length=12)
-    reflex_modes: list[str] = Field(default_factory=list, max_length=8)
-    last_death_pos: tuple[float, float, float] | str | None = None
-    last_death_dimension: str = ""
-    last_death_at: float | None = Field(default=None, ge=0)
-    cave_entry_pos: tuple[float, float, float] | str | None = None
-    wearing_gold_armor: bool = False
-    has_water_bucket: bool = False
-    updated_at: float = 0.0
-
-    @field_validator("equipment")
-    @classmethod
-    def _validate_equipment(cls, value: dict[str, str]) -> dict[str, str]:
-        if not isinstance(value, dict):
-            raise ValueError("invalid_equipment")
-        if set(value) - set(_EQUIPMENT_SLOTS):
-            raise ValueError("unknown_equipment_slot")
-        normalized: dict[str, str] = {}
-        for slot in _EQUIPMENT_SLOTS:
-            raw_item = value.get(slot, "")
-            if not isinstance(raw_item, str):
-                raise ValueError("invalid_equipment_item")
-            if raw_item and not _ITEM_ID_RE.fullmatch(raw_item):
-                raise ValueError("invalid_equipment_item")
-            normalized[slot] = raw_item
-        return normalized
-
-    @field_validator("inventory_summary")
-    @classmethod
-    def _validate_inventory_summary(cls, value: list[str]) -> list[str]:
-        if len(value) > 16:
-            raise ValueError("inventory_summary_too_long")
-        for entry in value:
-            if not isinstance(entry, str) or not _INVENTORY_ENTRY_RE.fullmatch(entry):
-                raise ValueError("invalid_inventory_entry")
-        return value
-
-    @field_validator("free_slots", "safe_food_count", "sky_light", "last_death_at", mode="before")
-    @classmethod
-    def _reject_bool_numeric(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            raise ValueError("numeric_bool_forbidden")
-        return value
-
-    @field_validator("guard_target")
-    @classmethod
-    def _validate_guard_target(cls, value: str) -> str:
-        if value and not _PLAYER_ID_RE.fullmatch(value):
-            raise ValueError("invalid_guard_target")
-        return value
-
-    @field_validator("nearby_resources")
-    @classmethod
-    def _validate_nearby_resources(cls, value: list[str]) -> list[str]:
-        if len(value) > 12:
-            raise ValueError("nearby_resources_too_long")
-        for entry in value:
-            if not isinstance(entry, str) or not _ITEM_ID_RE.fullmatch(entry):
-                raise ValueError("invalid_nearby_resource")
-        return value
-
-    @field_validator("reflex_modes")
-    @classmethod
-    def _validate_reflex_modes(cls, value: list[str]) -> list[str]:
-        if len(value) > 8:
-            raise ValueError("reflex_modes_too_long")
-        for entry in value:
-            if not isinstance(entry, str) or entry not in _VALID_REFLEX_MODES:
-                raise ValueError("invalid_reflex_mode")
-        return value
-
-
-class ConnectArgs(NoArgs):
-    intent: str = Field(default="", max_length=80)
-
-
-class DisconnectArgs(NoArgs):
-    sleep_server: bool | None = None
-
-
-class BuildArgs(NoArgs):
-    topic: str = Field(default="", max_length=80)
-
-
-class BlockArgs(NoArgs):
-    block_type: str = Field(default="", max_length=48, pattern=r"^[a-z0-9_:]*$")
-    count: int = Field(default=1, ge=1, le=8)
-
-
-class MineArgs(NoArgs):
-    block_type: str = Field(default="", max_length=48, pattern=r"^[a-z0-9_:]*$")
-    count: int = Field(default=1, ge=1, le=16)
-    mode: Literal["vein", "staircase", "branch"] = "vein"
-    target_y: int | None = Field(default=None, ge=-64, le=320)
-
-
-class CraftArgs(NoArgs):
-    item_name: str = Field(min_length=1, max_length=64)
-    count: int = Field(default=1, ge=1, le=16)
-
-    @field_validator("item_name")
-    @classmethod
-    def _validate_item_name(cls, value: str) -> str:
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_item_name")
-        return cleaned
-
-
-class AcquireArgs(CraftArgs):
-    """Arguments for 0-Token recursive resource gathering & crafting (`mc.acquire`)."""
-
-
-class SmeltArgs(NoArgs):
-    item_name: str = Field(default="", max_length=64)
-    count: int = Field(default=1, ge=1, le=16)
-    fuel_name: str = Field(default="", max_length=64)
-    mode: Literal["smelt", "collect", "status"] = "smelt"
-
-    @field_validator("item_name")
-    @classmethod
-    def _validate_item_name(cls, value: str) -> str:
-        if not value.strip():
-            return ""
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_item_name")
-        return cleaned
-
-    @field_validator("fuel_name")
-    @classmethod
-    def _validate_fuel_name(cls, value: str) -> str:
-        if not value.strip():
-            return ""
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_fuel_name")
-        return cleaned
-
-    @model_validator(mode="after")
-    def _require_item_for_smelt(self) -> SmeltArgs:
-        if self.mode == "smelt" and not self.item_name:
-            raise ValueError("invalid_item_name")
-        return self
-
-
-class HuntArgs(NoArgs):
-    target_mob: str = Field(default="", max_length=32)
-    count: int = Field(default=1, ge=1, le=3)
-
-    @field_validator("target_mob")
-    @classmethod
-    def _validate_target_mob(cls, value: str) -> str:
-        if not value.strip():
-            return ""
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_target_mob")
-        return cleaned
-
-
-class AttackArgs(NoArgs):
-    target_mob: str = Field(default="", max_length=32)
-    count: int = Field(default=1, ge=1, le=5)
-    max_distance: float | None = Field(default=None, ge=4.0, le=32.0)
-
-    @field_validator("target_mob")
-    @classmethod
-    def _validate_target_mob(cls, value: str) -> str:
-        if not value.strip():
-            return ""
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_target_mob")
-        return cleaned
-
-
-class ChestArgs(NoArgs):
-    mode: Literal["deposit", "withdraw", "inspect"] = "deposit"
-    item_name: str = Field(default="", max_length=64)
-    count: int = Field(default=16, ge=1, le=64)
-
-    @field_validator("item_name")
-    @classmethod
-    def _validate_item_name(cls, value: str) -> str:
-        if not value.strip():
-            return ""
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_item_name")
-        return cleaned
-
-
-class DropJunkArgs(NoArgs):
-    max_stacks: int | None = Field(default=None, ge=1, le=12)
-
-
-class PlaceArgs(NoArgs):
-    item_name: str = Field(min_length=1, max_length=64)
-    x: float | None = Field(default=None, ge=-30000000, le=30000000)
-    y: float | None = Field(default=None, ge=-2048, le=2048)
-    z: float | None = Field(default=None, ge=-30000000, le=30000000)
-
-    @field_validator("item_name")
-    @classmethod
-    def _validate_item_name(cls, value: str) -> str:
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_item_name")
-        return cleaned
-
-
-class GiveArgs(NoArgs):
-    target_player: str = Field(pattern=r"^[A-Za-z0-9_]{1,16}$")
-    item_name: str = Field(min_length=1, max_length=64)
-    count: int = Field(default=1, ge=1, le=64)
-
-    @field_validator("item_name")
-    @classmethod
-    def _validate_item_name(cls, value: str) -> str:
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_item_name")
-        return cleaned
-
-
-class ShelterArgs(NoArgs):
-    mode: Literal["auto", "enter", "exit"] = "auto"
-
-
-class GuardArgs(NoArgs):
-    target_player: str = Field(default="", max_length=16)
-
-    @field_validator("target_player")
-    @classmethod
-    def _validate_target_player(cls, value: str) -> str:
-        cleaned = value.strip()
-        if cleaned and not _PLAYER_ID_RE.fullmatch(cleaned):
-            raise ValueError("invalid_target_player")
-        return cleaned
-
-
-class FarmArgs(NoArgs):
-    mode: Literal["auto", "harvest", "plant", "till"] = "auto"
-    crop: str = Field(default="", max_length=48)
-    count: int = Field(default=8, ge=1, le=16)
-    radius: int | None = Field(default=None, ge=2, le=24)
-
-    @field_validator("crop")
-    @classmethod
-    def _validate_crop(cls, value: str) -> str:
-        if not value.strip():
-            return ""
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_crop")
-        return cleaned
-
-
-class InteractArgs(NoArgs):
-    mode: Literal[
-        "fill_water",
-        "place_water",
-        "pickup_water",
-        "light_portal",
-        "enter_portal",
-        "throw_eye",
-        "reclaim_bed",
-        "reclaim_station",
-    ]
-    item_name: str = Field(default="", max_length=64)
-    station_type: str = Field(default="", max_length=64)
-    x: float | None = Field(default=None, ge=-30000000, le=30000000)
-    y: float | None = Field(default=None, ge=-2048, le=2048)
-    z: float | None = Field(default=None, ge=-30000000, le=30000000)
-
-    @field_validator("item_name", "station_type")
-    @classmethod
-    def _validate_item_name(cls, value: str) -> str:
-        if not value.strip():
-            return ""
-        cleaned = _normalize_item_id(value)
-        if not cleaned:
-            raise ValueError("invalid_item_name")
-        return cleaned
-
-
-class PositionArgs(NoArgs):
-    x: float = Field(ge=-30000000, le=30000000)
-    y: float | None = Field(default=None, ge=-2048, le=2048)
-    z: float = Field(ge=-30000000, le=30000000)
-    xz_only: bool = False
-    max_distance: float | None = Field(default=None, ge=1.0, le=2048.0)
-
-    @model_validator(mode="after")
-    def _require_y_unless_xz_only(self) -> PositionArgs:
-        if not self.xz_only and self.y is None:
-            raise ValueError("missing_y_coordinate")
-        return self
-
-
-class FollowArgs(NoArgs):
-    target_player: str = Field(pattern=r"^[A-Za-z0-9_]{1,16}$")
-
-
-class ChatArgs(NoArgs):
-    message: str = Field(min_length=1, max_length=120)
-
-    @field_validator("message")
-    @classmethod
-    def _validate_message(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("empty_chat_message")
-        if cleaned.startswith("/"):
-            raise ValueError("mc_command_forbidden")
-        return cleaned
-
-
-_EFFORTFUL_VERBS = frozenset(
-    {
-        "explore",
-        "goto",
-        "mine",
-        "gather",
-        "craft",
-        "acquire",
-        "smelt",
-        "hunt",
-        "attack",
-        "sleep",
-        "chest",
-        "drop_junk",
-        "place",
-        "give",
-        "shelter",
-        "farm",
-        "interact",
-        "follow",
-    }
-)
-_OWNER_CHAT_VERBS = frozenset({"connect", "disconnect"})
-_MACRO_PLANNER_VERBS = frozenset({"build_plan"})
-_MICRO_GAME_VERBS = frozenset(
-    {
-        "explore",
-        "mine",
-        "gather",
-        "craft",
-        "acquire",
-        "smelt",
-        "hunt",
-        "attack",
-        "farm",
-        "interact",
-        "sleep",
-        "chest",
-        "drop_junk",
-        "place",
-        "give",
-        "shelter",
-        "guard",
-        "evade",
-        "goto",
-        "follow",
-        "chat",
-        "observe",
-        "look_signs",
-        "stop",
-        "idle",
-    }
-)
-_ADMIN_ONLY_VERBS = frozenset({"status", "pause", "resume"})
-_TACTICAL_MC_EVENTS = frozenset(
-    {
-        "mc_health_alert",
-        "mc_death",
-        "mc_creeper_alert",
-        "mc_combat_retreat",
-        "mc_low_food",
-    }
-)
+_fmt_num = fmt_num
 
 
 class MinecraftSlotModule(BaseModule):
@@ -702,7 +134,7 @@ class MinecraftSlotModule(BaseModule):
             "build_plan": ("在记事本里记下接下来想在 Minecraft 里搭的建筑点子", BuildArgs),
             "explore": ("在 Minecraft 世界里四处探索地形与新发现", NoArgs),
             "mine": ("在游戏里挖掘指定矿石或方块（支持矿脉/阶梯/鱼骨挖矿）", MineArgs),
-            "gather": ("在游戏里收集指定资源方块", BlockArgs),
+            "gather": ("在游戏里收集指定资源方块", GatherArgs),
             "craft": (
                 "在游戏里合成指定工具、武器、护甲或物品（支持2x2和3x3工作台）",
                 CraftArgs,
@@ -782,18 +214,7 @@ class MinecraftSlotModule(BaseModule):
                     )
                 elif res.artifacts.get("not_dispatched") or res.reason == "node_not_dispatched":
                     status, reason = "not_dispatched", res.reason
-                elif res.reason in {
-                    "mc_rpc_timeout",
-                    "mc_invalid_response",
-                    "node_rpc_timeout",
-                    "node_disconnected",
-                    "mc_invalid_receipt",
-                    "node_invalid_response",
-                    "mc_bridge_timeout",
-                    "mc_bridge_disconnected",
-                    "mc_bridge_invalid_response",
-                    "node_rpc_failed",
-                }:
+                elif res.reason in _UNCERTAIN_REASONS:
                     status, reason = "uncertain", res.reason
                 else:
                     status, reason = "gated_skip", res.reason
@@ -856,200 +277,11 @@ class MinecraftSlotModule(BaseModule):
             if key in raw:
                 setattr(self, key, bool(raw[key]))
 
+    def _sanitize_text(self, text: str, max_tokens: int) -> str:
+        return sanitize_sensor_text(text, self.settings, max_tokens=max_tokens)
+
     def _sanitize_snapshot(self, raw: dict[str, Any] | MinecraftSnapshot) -> MinecraftSnapshot:
-        raw_dict = raw.model_dump() if isinstance(raw, MinecraftSnapshot) else dict(raw)
-        if isinstance(raw_dict.get("snapshot"), dict) and not any(
-            k in raw_dict for k in _SNAPSHOT_FIELD_KEYS
-        ):
-            source = dict(raw_dict["snapshot"])
-        else:
-            source = raw_dict
-        data = {k: v for k, v in source.items() if k not in _NON_SNAPSHOT_KEYS}
-        connected = bool(data.get("connected", False))
-        dimension = _normalize_dimension(data.get("dimension"), self.settings)
-        pos = _normalize_pos(data.get("pos"), self.settings) if connected else None
-
-        raw_health = data.get("health")
-        health = (
-            float(raw_health)
-            if connected
-            and isinstance(raw_health, (int, float))
-            and not isinstance(raw_health, bool)
-            and math.isfinite(float(raw_health))
-            and float(raw_health) >= 0
-            else None
-        )
-        raw_food = data.get("food")
-        food = (
-            float(raw_food)
-            if connected
-            and isinstance(raw_food, (int, float))
-            and not isinstance(raw_food, bool)
-            and math.isfinite(float(raw_food))
-            and float(raw_food) >= 0
-            else None
-        )
-        activity = sanitize_sensor_text(
-            str(data.get("activity") or ""), self.settings, max_tokens=20
-        )
-
-        raw_entities = data.get("nearby_entities") or []
-        entities: list[str] = []
-        if connected:
-            if isinstance(raw_entities, (list, tuple)):
-                for item in raw_entities[:5]:
-                    clean_item = sanitize_sensor_text(str(item), self.settings, max_tokens=10)
-                    if clean_item:
-                        entities.append(clean_item)
-            elif isinstance(raw_entities, str) and raw_entities.strip():
-                clean_item = sanitize_sensor_text(raw_entities, self.settings, max_tokens=12)
-                if clean_item:
-                    entities.append(clean_item)
-
-        raw_players = data.get("nearby_players") or []
-        players: list[str] = []
-        if connected:
-            if isinstance(raw_players, (list, tuple)):
-                for item in raw_players[:6]:
-                    clean_player = sanitize_sensor_text(str(item), self.settings, max_tokens=10)
-                    if clean_player and clean_player not in players:
-                        players.append(clean_player)
-            elif isinstance(raw_players, str) and raw_players.strip():
-                clean_player = sanitize_sensor_text(raw_players, self.settings, max_tokens=10)
-                if clean_player:
-                    players.append(clean_player)
-
-        raw_chat = data.get("recent_chat_or_sign")
-        if isinstance(raw_chat, (list, tuple)):
-            joined = " / ".join(str(x) for x in raw_chat if x is not None)
-        else:
-            joined = str(raw_chat or "")
-        recent_chat_or_sign = sanitize_sensor_text(joined, self.settings, max_tokens=20)
-
-        raw_ts = data.get("updated_at")
-        updated_at = (
-            float(raw_ts)
-            if isinstance(raw_ts, (int, float))
-            and not isinstance(raw_ts, bool)
-            and math.isfinite(float(raw_ts))
-            else time.time()
-        )
-        active_task = (
-            sanitize_sensor_text(str(data.get("active_task") or ""), self.settings, max_tokens=12)[
-                :24
-            ]
-            .strip()
-            .lower()
-            if connected
-            else ""
-        )
-        equipment = _sanitize_equipment(data.get("equipment"), connected=connected)
-        inventory_summary = _sanitize_inventory_summary(
-            data.get("inventory_summary"), connected=connected
-        )
-        raw_free = data.get("free_slots")
-        free_slots = (
-            raw_free
-            if connected
-            and isinstance(raw_free, int)
-            and not isinstance(raw_free, bool)
-            and 0 <= raw_free <= 36
-            else None
-        )
-        raw_safe_food = data.get("safe_food_count")
-        safe_food_count = (
-            raw_safe_food
-            if connected
-            and isinstance(raw_safe_food, int)
-            and not isinstance(raw_safe_food, bool)
-            and 0 <= raw_safe_food <= 2304
-            else None
-        )
-        in_water = bool(data.get("in_water")) if connected else False
-        in_shelter = bool(data.get("in_shelter")) if connected else False
-        raw_sky_exposed = data.get("sky_exposed")
-        sky_exposed = raw_sky_exposed if connected and isinstance(raw_sky_exposed, bool) else None
-        raw_sky_light = data.get("sky_light")
-        sky_light = (
-            raw_sky_light
-            if connected
-            and isinstance(raw_sky_light, int)
-            and not isinstance(raw_sky_light, bool)
-            and 0 <= raw_sky_light <= 15
-            else None
-        )
-        raw_mode = data.get("combat_mode")
-        combat_mode: Literal["evade", "guard"] = "guard" if raw_mode == "guard" else "evade"
-        raw_guard_target = data.get("guard_target")
-        guard_target = (
-            raw_guard_target.strip()
-            if connected
-            and combat_mode == "guard"
-            and isinstance(raw_guard_target, str)
-            and _PLAYER_ID_RE.fullmatch(raw_guard_target.strip())
-            else ""
-        )
-        time_of_day = _sanitize_time_of_day(data.get("time_of_day"), connected=connected)
-        nearby_resources = _sanitize_nearby_resources(
-            data.get("nearby_resources"), connected=connected
-        )
-        reflex_modes = _sanitize_reflex_modes(data.get("reflex_modes"), connected=connected)
-        last_death_pos = (
-            _normalize_pos(data.get("last_death_pos"), self.settings) if connected else None
-        )
-        last_death_dimension = (
-            _normalize_dimension(data.get("last_death_dimension"), self.settings)
-            if connected
-            else ""
-        )
-        raw_death_at = data.get("last_death_at")
-        last_death_at = (
-            float(raw_death_at)
-            if connected
-            and isinstance(raw_death_at, (int, float))
-            and not isinstance(raw_death_at, bool)
-            and math.isfinite(float(raw_death_at))
-            and float(raw_death_at) >= 0
-            else None
-        )
-        cave_entry_pos = (
-            _normalize_pos(data.get("cave_entry_pos"), self.settings) if connected else None
-        )
-        wearing_gold_armor = bool(data.get("wearing_gold_armor")) if connected else False
-        has_water_bucket = bool(data.get("has_water_bucket")) if connected else False
-
-        return MinecraftSnapshot(
-            connected=connected,
-            dimension=dimension,
-            pos=pos,
-            health=health,
-            food=food,
-            activity=activity,
-            active_task=active_task,
-            nearby_entities=entities,
-            nearby_players=tuple(players),
-            recent_chat_or_sign=recent_chat_or_sign,
-            equipment=equipment,
-            inventory_summary=inventory_summary,
-            free_slots=free_slots,
-            safe_food_count=safe_food_count,
-            in_water=in_water,
-            in_shelter=in_shelter,
-            sky_exposed=sky_exposed,
-            sky_light=sky_light,
-            combat_mode=combat_mode,
-            guard_target=guard_target,
-            time_of_day=time_of_day,
-            nearby_resources=nearby_resources,
-            reflex_modes=reflex_modes,
-            last_death_pos=last_death_pos,
-            last_death_dimension=last_death_dimension,
-            last_death_at=last_death_at,
-            cave_entry_pos=cave_entry_pos,
-            wearing_gold_armor=wearing_gold_armor,
-            has_water_bucket=has_water_bucket,
-            updated_at=updated_at,
-        )
+        return sanitize_snapshot_dict(raw, text_sanitizer=self._sanitize_text)
 
     def apply_snapshot(self, raw: dict[str, Any] | MinecraftSnapshot) -> MinecraftSnapshot:
         """Sanitize and store a remote Mineflayer snapshot synchronously."""
@@ -1089,13 +321,17 @@ class MinecraftSlotModule(BaseModule):
         """Publish a sanitized MilestoneEvent via the attached WorldStateManager."""
         if self.world_state is None:
             return None
-        macro_imp: Literal["low", "normal", "high"] = (
-            "normal" if event_type in _TACTICAL_MC_EVENTS and importance == "high" else importance
+        macro_imp = downgrade_tactical_importance(event_type, importance)
+        out_payload = enrich_mc_milestone_payload(
+            event_type,
+            payload if payload is not None else {},
+            default_dimension=self.snapshot.dimension,
+            text_sanitizer=self._sanitize_text,
         )
         return await self.world_state.publish_event(
             self.module_id,
             event_type,
-            payload if payload is not None else {},
+            out_payload,
             importance=macro_imp,
         )
 
@@ -1112,22 +348,31 @@ class MinecraftSlotModule(BaseModule):
 
         if self.world_state is not None:
             explicit = milestone or (raw.get("milestone") if isinstance(raw, dict) else None)
+            exp_type = ""
             if isinstance(explicit, dict) and explicit.get("event_type"):
-                imp = explicit.get("importance", "normal")
-                if imp not in ("low", "normal", "high"):
-                    imp = "normal"
+                imp_raw = explicit.get("importance", "normal")
+                imp: Literal["low", "normal", "high"] = (
+                    imp_raw if imp_raw in ("low", "normal", "high") else "normal"
+                )
+                exp_type = str(explicit["event_type"])
                 await self.publish_milestone(
-                    str(explicit["event_type"]),
+                    exp_type,
                     dict(explicit.get("payload") or {}),
                     importance=imp,
                 )
-            elif not prev.connected and curr.connected:
+
+            if not prev.connected and curr.connected and exp_type != "mc_connected":
                 await self.publish_milestone(
                     "mc_connected",
                     {"dimension": curr.dimension, "activity": curr.activity},
                     importance="normal",
                 )
-            elif was_initialized and prev.connected and not curr.connected:
+            elif (
+                was_initialized
+                and prev.connected
+                and not curr.connected
+                and exp_type not in ("mc_disconnected", "mc_idle_disconnected")
+            ):
                 await self.publish_milestone(
                     "mc_disconnected",
                     {"activity": curr.activity},
@@ -1139,6 +384,7 @@ class MinecraftSlotModule(BaseModule):
                 and prev.dimension
                 and curr.dimension
                 and prev.dimension != curr.dimension
+                and exp_type != "dimension_changed"
             ):
                 await self.publish_milestone(
                     "dimension_changed",
@@ -1203,11 +449,7 @@ class MinecraftSlotModule(BaseModule):
     def _serialize_pos(
         self, raw_pos: tuple[float, float, float] | str | None
     ) -> list[float] | str | None:
-        if isinstance(raw_pos, tuple):
-            return [float(v) for v in raw_pos]
-        if isinstance(raw_pos, str):
-            return sanitize_sensor_text(raw_pos, self.settings, max_tokens=16) or None
-        return None
+        return serialize_pos(raw_pos, text_sanitizer=self._sanitize_text)
 
     def status_dict(self) -> dict[str, Any]:
         """Return a strictly sanitized status dictionary for /admin and telemetry."""
@@ -1218,7 +460,7 @@ class MinecraftSlotModule(BaseModule):
             "mc_configured": bool(self.mc_configured),
             "connected": bool(snap.connected),
             "paused": bool(self.paused),
-            "dimension": _normalize_dimension(snap.dimension, self.settings),
+            "dimension": normalize_dimension(snap.dimension, text_sanitizer=self._sanitize_text),
             "pos": self._serialize_pos(snap.pos),
             "health": snap.health,
             "food": snap.food,
@@ -1251,7 +493,9 @@ class MinecraftSlotModule(BaseModule):
             "nearby_resources": list(snap.nearby_resources[:12]),
             "reflex_modes": list(snap.reflex_modes[:8]),
             "last_death_pos": self._serialize_pos(snap.last_death_pos),
-            "last_death_dimension": _normalize_dimension(snap.last_death_dimension, self.settings),
+            "last_death_dimension": normalize_dimension(
+                snap.last_death_dimension, text_sanitizer=self._sanitize_text
+            ),
             "last_death_at": snap.last_death_at,
             "cave_entry_pos": self._serialize_pos(snap.cave_entry_pos),
             "wearing_gold_armor": bool(snap.wearing_gold_armor),

@@ -7,105 +7,30 @@ import logging
 import math
 from typing import Any, Literal
 
+from hakimi_plugin_sdk.mc_common import (
+    BRIDGE_FLAG_KEYS as _BRIDGE_FLAG_KEYS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    MC_ALLOWED_DISPATCH_FIELDS as _MC_ALLOWED_DISPATCH_FIELDS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    OPTIONAL_EMPTY_STR_FIELDS as _OPTIONAL_EMPTY_STR_FIELDS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    STATUS_SYNC_KEYS as _STATUS_SYNC_KEYS,
+)
+from hakimi_plugin_sdk.mc_common import (
+    downgrade_tactical_importance,
+    enrich_mc_milestone_payload,
+    sanitize_goal_artifacts,
+)
+
 from ..security import Rejected
 from ..world_state import WorldStateManager
 from .base import sanitize_sensor_text
 from .minecraft_slot import MinecraftSlotModule
 
 _MC_DISPATCH_GOAL_RPC_TIMEOUT = 50.0
-_TACTICAL_MC_EVENTS = frozenset(
-    {
-        "mc_health_alert",
-        "mc_death",
-        "mc_creeper_alert",
-        "mc_combat_retreat",
-        "mc_low_food",
-    }
-)
-_MC_ALLOWED_DISPATCH_FIELDS = (
-    "action_type",
-    "intent",
-    "topic",
-    "block_type",
-    "item_name",
-    "fuel_name",
-    "target_mob",
-    "crop",
-    "mode",
-    "station_type",
-    "count",
-    "max_stacks",
-    "radius",
-    "max_distance",
-    "target_y",
-    "x",
-    "y",
-    "z",
-    "xz_only",
-    "target_player",
-    "message",
-    "sleep_server",
-    "intent_note",
-    "mood",
-    "gate_condition",
-)
-_OPTIONAL_EMPTY_STR_FIELDS = frozenset(
-    {
-        "intent",
-        "topic",
-        "block_type",
-        "item_name",
-        "fuel_name",
-        "target_mob",
-        "crop",
-        "mode",
-        "station_type",
-        "target_player",
-    }
-)
-_STATUS_SYNC_KEYS = (
-    "snapshot",
-    "bridge_ready",
-    "mc_enabled",
-    "mc_configured",
-    "paused",
-    "connected",
-    "activity",
-    "phase",
-    "combat_mode",
-    "guard_target",
-)
-_PASSTHROUGH_ARTIFACT_KEYS = (
-    "partial",
-    "steps_completed",
-    "smelted_count",
-    "remaining_in_furnace",
-    "moved_blocks",
-    "fled_to",
-    "block",
-    "pos",
-    "station_pos",
-    "bed_pos",
-    "chest_pos",
-    "chest_summary",
-    "uncollected_count",
-    "signs",
-    "rare_blocks",
-    "missing_materials",
-    "killed_count",
-    "attacked_count",
-    "harvested_count",
-    "planted_count",
-    "segments_completed",
-    "remaining_distance",
-    "heading",
-    "bearing_deg",
-    "used_cave_breadcrumb",
-    "station_type",
-    "furnace_pos",
-    "placed_pos",
-    "shelter_pos",
-)
 
 
 class MinecraftNodeAdapter:
@@ -138,16 +63,20 @@ class MinecraftNodeAdapter:
             disconnected = not snap.connected
         await world.experience.mc_snapshot(task, snap.updated_at, disconnected=disconnected)
 
+    def _sanitize_text(self, text: str, max_tokens: int) -> str:
+        return sanitize_sensor_text(text, self.s, max_tokens=max_tokens)
+
     async def _apply_mc_status_data(
         self, mc_mod: MinecraftSlotModule, data: dict[str, Any]
     ) -> None:
         if isinstance(data.get("snapshot"), dict):
             snap = dict(data["snapshot"])
-            for flag in ("bridge_ready", "mc_enabled", "mc_configured", "paused"):
+            for flag in _BRIDGE_FLAG_KEYS:
                 if flag in data:
                     snap[flag] = data[flag]
             await mc_mod.update_snapshot(snap)
-        mc_mod.apply_status(data)
+        else:
+            mc_mod.apply_status(data)
         await self._sync_mc_world_focus(mc_mod)
 
     async def _sync_mc_node_status(self) -> None:
@@ -251,17 +180,13 @@ class MinecraftNodeAdapter:
             ok = data.get("bridge_ready") is True
         else:
             ok = data.get("accepted") is True
-        artifacts: dict[str, Any] = {
-            k: getattr(module, k) for k in ("bridge_ready", "mc_enabled", "mc_configured", "paused")
-        }
-        artifacts["connected"] = module.snapshot.connected
-        if "accepted" in data:
-            artifacts["accepted"] = data["accepted"] is True
-        if "phase" in data:
-            artifacts["phase"] = sanitize_sensor_text(str(data["phase"]), self.s, max_tokens=12)
-        for key in _PASSTHROUGH_ARTIFACT_KEYS:
-            if key in data and data[key] is not None:
-                artifacts[key] = data[key]
+        base_flags: dict[str, Any] = {k: getattr(module, k) for k in _BRIDGE_FLAG_KEYS}
+        base_flags["connected"] = module.snapshot.connected
+        artifacts = sanitize_goal_artifacts(
+            data,
+            base_flags=base_flags,
+            text_sanitizer=self._sanitize_text,
+        )
         return {
             "ok": ok,
             "summary": data.get("summary") or await module.get_sensor_summary(),
@@ -287,8 +212,7 @@ class MinecraftNodeAdapter:
             importance: Literal["low", "normal", "high"] = (
                 raw_imp if raw_imp in ("low", "normal", "high") else "normal"
             )
-            if clean_type in _TACTICAL_MC_EVENTS and importance == "high":
-                importance = "normal"
+            importance = downgrade_tactical_importance(clean_type, importance)
             event_data = (
                 dict(payload["payload"])
                 if isinstance(payload.get("payload"), dict)
@@ -297,6 +221,12 @@ class MinecraftNodeAdapter:
                     for k, v in payload.items()
                     if k not in {"event_type", "type", "importance", "event_id"}
                 }
+            )
+            event_data = enrich_mc_milestone_payload(
+                clean_type,
+                event_data,
+                default_dimension=self.module.snapshot.dimension,
+                text_sanitizer=self._sanitize_text,
             )
             ws_mgr = await self._ensure_world_state_ready()
             await ws_mgr.publish_event(
