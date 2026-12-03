@@ -124,7 +124,7 @@ class MinecraftSlotModule(BaseModule):
         verbs: dict[str, tuple[str, type[BaseModel]]] = {
             "connect": (
                 "登录进入 Minecraft 服务器上线游玩（白天精力充沛、想自己挖矿盖房探索或"
-                "陪玩家玩时均可安排；如服务端休眠会自动唤醒）",
+                "陪玩家玩时均可安排）",
                 ConnectArgs,
             ),
             "disconnect": (
@@ -197,15 +197,6 @@ class MinecraftSlotModule(BaseModule):
                     args["topic"] = sanitize_sensor_text(
                         str(call.evidence["payload"].get("title", "")), self.settings, max_tokens=20
                     )
-                if verb == "disconnect":
-                    exit_reason = str(call.ticket.get("exit_reason") or "").strip()
-                    sleep_server = args.get("sleep_server")
-                    if sleep_server is None:
-                        args["sleep_server"] = bool(
-                            exit_reason == "sleeping" and not self.snapshot.nearby_players
-                        )
-                    else:
-                        args["sleep_server"] = bool(sleep_server)
                 res = await self.dispatch_goal({"action_type": verb, **args})
                 if res.ok:
                     status, reason = (
