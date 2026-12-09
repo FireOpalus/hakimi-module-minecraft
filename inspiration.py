@@ -1,13 +1,9 @@
 """Public learning events that can supply a building idea."""
 
-import re
-
 from hakimi.life_rules import Reaction
 from hakimi.world_state import MilestoneEvent
-
-_MC_THEME = re.compile(
-    r"我的世界|minecraft|\bmc\b|红石|生电|建筑教程|生存建筑|刷铁机|下界|末地|苦力怕", re.I
-)
+from hakimi_plugin_sdk.mc_common import MC_THEME_RE as _MC_THEME
+from hakimi_plugin_sdk.mc_common import is_mc_theme_text
 
 
 def build_from_video(event: MilestoneEvent) -> Reaction | None:
@@ -19,7 +15,7 @@ def build_from_video(event: MilestoneEvent) -> Reaction | None:
     ):
         return None
     topic = str(event.payload.get("title", ""))
-    if event.event_type == "bili_mc_inspiration" or _MC_THEME.search(
+    if event.event_type == "bili_mc_inspiration" or is_mc_theme_text(
         topic + " " + str(event.payload.get("summary", ""))
     ):
         return Reaction(
@@ -31,3 +27,6 @@ def build_from_video(event: MilestoneEvent) -> Reaction | None:
             legacy_verb="build_plan",
         )
     return None
+
+
+__all__ = ["_MC_THEME", "build_from_video"]
